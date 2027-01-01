@@ -1,0 +1,152 @@
+name: engine
+
+# Builds libbloodbrowser.so (Blood Browser v0.1.14 engine, Android arm64, API 28)
+# from the official source with the pinned official Blood 0.0.21 toolchain and NDK r27c.
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "release, dev, or auto (release first, --dev if it fails)"
+        type: choice
+        default: auto
+        options: [auto, release, dev]
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/engine.yml
+      - build-engine-android.sh
+      - app/shim/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BB_REPO: https://github.com/context-dot-dev/blood-browser.git
+  BB_TAG: v0.1.14
+  BB_COMMIT: f0302b6f00984a7d9acc06bffe0abf56ca9d5ffa
+  NDK_URL: https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+  # From Google's official SDK repository manifest (repository2-3.xml).
+  NDK_SHA1: 090e8083a715fdb1a3e402d0763c388abb03fb4e
+  NDK_SIZE: "663987688"
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /opt/google \
+            /usr/local/julia* /opt/az /usr/local/aws-cli 2>/dev/null || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          df -h / /mnt || true
+
+      - name: Swap (memory + swap >= 24 GB)
+        run: |
+          set -euo pipefail
+          free -h; swapon --show || true
+          best=/ free_kb=0
+          for dir in / /mnt; do
+            kb=$(df -Pk "$dir" 2>/dev/null | awk 'NR==2{print $4}') || continue
+            if [ -n "$kb" ] && [ "$kb" -gt "$free_kb" ]; then best=$dir free_kb=$kb; fi
+          done
+          size=$(( free_kb / 1048576 - 12 )); [ $size -gt 24 ] && size=24
+          echo "swapfile on $best: ${size}G"
+          [ $size -ge 8 ] || { echo "::error::not enough disk for swap"; exit 1; }
+          f="${best%/}/bb-swapfile"
+          sudo fallocate -l "${size}G" "$f" || sudo dd if=/dev/zero of="$f" bs=1M count=$((size*1024)) status=none
+          sudo chmod 600 "$f"; sudo mkswap "$f" >/dev/null; sudo swapon "$f"
+          free -h; swapon --show
+          total=$(awk '/^(MemTotal|SwapTotal):/{n+=$2} END{print int(n/1048576)}' /proc/meminfo)
+          echo "memory+swap: ${total} GB"
+          [ "$total" -ge 20 ] || { echo "::error::memory+swap below 20 GB"; exit 1; }
+
+      - name: Official Blood Browser source (verified tag commit)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$BB_TAG" "$BB_REPO" "$RUNNER_TEMP/bb-src"
+          got=$(git -C "$RUNNER_TEMP/bb-src" rev-parse HEAD)
+          echo "tag $BB_TAG -> $got"
+          [ "$got" = "$BB_COMMIT" ] || { echo "::error::tag commit mismatch ($got)"; exit 1; }
+          grep -F 'toolchain: "0.0.21"' "$RUNNER_TEMP/bb-src/workspace.blood"
+
+      - name: Official Blood 0.0.21 toolchain (upstream install.sh, checksum-verified) + packages
+        working-directory: ${{ runner.temp }}/bb-src
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld binutils file unzip >/dev/null
+          # install.sh pins the Blood installer by SHA-256 (56f2d69e...), installs 0.0.21, then `blood pkg fetch`
+          # (locked packages verified against package.lock blake3 hashes).
+          ./install.sh toolchain
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+
+      - name: Android NDK r27c (official zip, SHA-1 + size verified)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o ndk.zip "$NDK_URL"
+          echo "$NDK_SHA1  ndk.zip" | sha1sum -c -
+          [ "$(stat -c %s ndk.zip)" = "$NDK_SIZE" ]
+          sha256sum ndk.zip
+          unzip -q ndk.zip && rm ndk.zip
+          grep Pkg.Revision android-ndk-r27c/source.properties
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >>"$GITHUB_ENV"
+
+      - name: Build libbbcompat.so (DNS shim) with NDK clang
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          T=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          $T/aarch64-linux-android28-clang -shared -fPIC -O2 -Wall -Wextra -o out/libbbcompat.so app/shim/bbcompat.c -ldl
+          $T/llvm-strip --strip-unneeded out/libbbcompat.so
+          file out/libbbcompat.so
+
+      - name: Build engine for android-arm64
+        env:
+          PROFILE: ${{ inputs.profile || 'auto' }}
+        run: |
+          SRC="$RUNNER_TEMP/bb-src" OUT="$PWD/out" ./build-engine-android.sh
+
+      - name: Inspect
+        if: always()
+        run: |
+          cd out || exit 0
+          ls -la
+          [ -f libbloodbrowser.so ] || exit 0
+          T=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          {
+            echo "## file"; file libbloodbrowser.so libbbcompat.so
+            echo "## readelf -h"; readelf -h libbloodbrowser.so
+            echo "## readelf -l"; readelf -lW libbloodbrowser.so
+            echo "## readelf -d"; readelf -dW libbloodbrowser.so
+            echo "## undefined dynamic symbols"; $T/llvm-nm -D --undefined-only libbloodbrowser.so
+          } > inspect.txt 2>&1
+          cat inspect.txt
+          sha256sum libbloodbrowser.so libbbcompat.so > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: blood-browser-android-arm64-engine
+          path: |
+            out/libbloodbrowser.so
+            out/libbbcompat.so
+            out/SHA256SUMS
+            out/inspect.txt
+            out/PROFILE
+            out/build-*.log
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,9 @@
+keystore/
+password.txt
+*.jks
+*.keystore
+build/
+out/
+*.apk
+*.idsig
+app/jniLibs/arm64-v8a/*.so
