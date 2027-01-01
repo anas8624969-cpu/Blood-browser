@@ -112,6 +112,11 @@ jobs:
           $T/aarch64-linux-android28-clang -shared -fPIC -O2 -Wall -Wextra -o out/libbbcompat.so app/shim/bbcompat.c -ldl
           $T/llvm-strip --strip-unneeded out/libbbcompat.so
           file out/libbbcompat.so
+          # API-28 compat object linked into the engine + BLOOD_CC wrapper next to the NDK clang
+          $T/aarch64-linux-android28-clang -c -fPIC -O2 -Wall -Wextra -o "$RUNNER_TEMP/api28compat.o" app/shim/api28compat.c
+          install -m 755 app/shim/ndk-clang-wrapper.sh "$T/bb-clang"
+          echo "BLOOD_CC=$T/bb-clang" >>"$GITHUB_ENV"
+          echo "BB_COMPAT_OBJ=$RUNNER_TEMP/api28compat.o" >>"$GITHUB_ENV"
 
       - name: Build engine for android-arm64
         env:
@@ -132,6 +137,12 @@ jobs:
             echo "## readelf -l"; readelf -lW libbloodbrowser.so
             echo "## readelf -d"; readelf -dW libbloodbrowser.so
             echo "## undefined dynamic symbols"; $T/llvm-nm -D --undefined-only libbloodbrowser.so
+            echo "## undefined symbols missing from the API-28 NDK stubs (should be empty)"
+            S=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android
+            for l in $(readelf -dW libbloodbrowser.so | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+              f=$S/28/$l; [ -f "$f" ] || f=$S/$l; if [ -f "$f" ]; then $T/llvm-nm -D --defined-only "$f" | awk '{print $NF}'; else echo "WARN no stub $l" >&2; fi
+            done | sed 's/@.*//' | sort -u > /tmp/defs28
+            $T/llvm-nm -D --undefined-only libbloodbrowser.so | awk '{print $NF}' | sed 's/@.*//' | sort -u | comm -23 - /tmp/defs28
           } > inspect.txt 2>&1
           cat inspect.txt
           sha256sum libbloodbrowser.so libbbcompat.so > SHA256SUMS

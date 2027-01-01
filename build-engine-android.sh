@@ -18,6 +18,7 @@ export PATH="$HOME/.blood/bin:$PATH" ANDROID_NDK_HOME
 mkdir -p "$OUT"
 cd "$SRC"
 blood --version
+echo "BLOOD_CC=${BLOOD_CC:-unset} BB_COMPAT_OBJ=${BB_COMPAT_OBJ:-unset}"
 
 monitor() { while sleep 60; do printf '[mem %s] ' "$(date -u +%H:%M:%S)"; free -m | awk 'NR>1{printf "%s used=%s free=%s  ", $1, $3, $4} END{print ""}'; done; }
 monitor & MON=$!
